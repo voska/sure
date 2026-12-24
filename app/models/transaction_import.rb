@@ -18,67 +18,29 @@ class TransactionImport < Import
       mappings.each(&:create_mappable!)
 
       new_transactions = []
-      updated_entries = []
-      claimed_entry_ids = Set.new # Track entries we've already claimed in this import
+      updates_by_entry_id = {}
 
-      rows.each_with_index do |row, index|
-        mapped_account = if account
-          account
-        else
-          mappings.accounts.mappable_for(row.account)
-        end
+      transactions = transactions_from_rows
+      existing_transactions = Account::UnlinkedTransactionIndex.new(
+        transactions.map { |attributes| attributes[:account] }.uniq,
+        dates: Range.new(*transactions.map { |attributes| attributes[:date] }.minmax)
+      )
 
-        # Guard against nil account - this happens when an account name in CSV is not mapped
-        if mapped_account.nil?
-          row_number = index + 1
-          account_name = row.account.presence || "(blank)"
-          error_message = "Row #{row_number}: Account '#{account_name}' is not mapped to an existing account. " \
-                         "Please map this account in the import configuration."
-          errors.add(:base, error_message)
-          raise Import::MappingError, error_message
-        end
+      transactions.each do |attributes|
+        # An entry is claimed at most once per import, so identical rows within
+        # the CSV are all imported as separate transactions.
+        duplicate_entry_id = existing_transactions.claim(**attributes.slice(:account, :date, :amount, :currency, :name))
 
-        category = mappings.categories.mappable_for(row.category)
-        tags = row.tags_list.map { |tag| mappings.tags.mappable_for(tag) }.compact
-
-        # Use account's currency when no currency column was mapped in CSV, with family currency as fallback
-        effective_currency = currency_col_label.present? ? row.currency : (mapped_account.currency.presence || family.currency)
-
-        # Check for duplicate transactions using the adapter's deduplication logic
-        # Pass claimed_entry_ids to exclude entries we've already matched in this import
-        # This ensures identical rows within the CSV are all imported as separate transactions
-        adapter = Account::ProviderImportAdapter.new(mapped_account)
-        duplicate_entry = adapter.find_duplicate_transaction(
-          date: row.date_iso,
-          amount: row.signed_amount,
-          currency: effective_currency,
-          name: row.name,
-          exclude_entry_ids: claimed_entry_ids
-        )
-
-        if duplicate_entry
-          # Update existing transaction instead of creating a new one. It keeps
-          # its original import (if any): the entry belongs to whoever created
-          # it, so reverting or deleting this import must not destroy it.
-          duplicate_entry.transaction.category = category if category.present?
-          duplicate_entry.transaction.tags = tags if tags.any?
-          duplicate_entry.notes = row.notes if row.notes.present?
-          duplicate_entry.import_locked = true  # Protect from provider sync overwrites
-          updated_entries << duplicate_entry
-          claimed_entry_ids.add(duplicate_entry.id)
+        if duplicate_entry_id
+          updates_by_entry_id[duplicate_entry_id] = attributes
         else
           # Create new transaction (no duplicate found)
           # Mark as import_locked to protect from provider sync overwrites
           new_transactions << Transaction.new(
-            category: category,
-            tags: tags,
+            category: attributes[:category],
+            tags: attributes[:tags],
             entry: Entry.new(
-              account: mapped_account,
-              date: row.date_iso,
-              amount: row.signed_amount,
-              name: row.name,
-              currency: effective_currency,
-              notes: row.notes,
+              **attributes.slice(:account, :date, :amount, :name, :currency, :notes),
               import: self,
               import_locked: true
             )
@@ -86,11 +48,7 @@ class TransactionImport < Import
         end
       end
 
-      # Save updated entries first
-      updated_entries.each do |entry|
-        entry.transaction.save!
-        entry.save!
-      end
+      update_existing_entries!(updates_by_entry_id)
 
       # Bulk import new transactions
       Transaction.import!(new_transactions, recursive: true) if new_transactions.any?
@@ -152,6 +110,55 @@ class TransactionImport < Import
   end
 
   private
+    # Each row's transaction as attributes, with its mapped records resolved.
+    def transactions_from_rows
+      accounts = mappings.accounts.mappables
+      categories = mappings.categories.mappables
+      tags = mappings.tags.mappables
+
+      rows.map.with_index(1) do |row, row_number|
+        mapped_account = account || accounts[row.account]
+
+        # Guard against nil account - this happens when an account name in CSV is not mapped
+        if mapped_account.nil?
+          account_name = row.account.presence || "(blank)"
+          error_message = "Row #{row_number}: Account '#{account_name}' is not mapped to an existing account. " \
+                         "Please map this account in the import configuration."
+          errors.add(:base, error_message)
+          raise Import::MappingError, error_message
+        end
+
+        {
+          account: mapped_account,
+          category: categories[row.category],
+          tags: row.tags_list.filter_map { |tag| tags[tag] },
+          date: row.date_iso.to_date,
+          amount: row.signed_amount,
+          name: row.name,
+          # Use account's currency when no currency column was mapped in CSV, with family currency as fallback
+          currency: currency_col_label.present? ? row.currency : (mapped_account.currency.presence || family.currency),
+          notes: row.notes
+        }
+      end
+    end
+
+    # Updates existing transactions instead of creating new ones. Each keeps
+    # its original import (if any): the entry belongs to whoever created it, so
+    # reverting or deleting this import must not destroy it.
+    def update_existing_entries!(updates_by_entry_id)
+      Entry.where(id: updates_by_entry_id.keys).preload(entryable: :tags).each do |entry|
+        category, tags, notes = updates_by_entry_id.fetch(entry.id).values_at(:category, :tags, :notes)
+
+        entry.transaction.category = category if category.present?
+        entry.transaction.tags = tags if tags.any?
+        entry.notes = notes if notes.present?
+        entry.import_locked = true  # Protect from provider sync overwrites
+
+        entry.transaction.save!
+        entry.save!
+      end
+    end
+
     def sure_export_csv?(csv_str, separator)
       # A dropped file is read as binary bytes; read it as UTF-8 so a BOM or
       # non-ASCII characters elsewhere in the file cannot raise.

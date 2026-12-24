@@ -18,6 +18,11 @@ class Import::Mapping < ApplicationRecord
       find_by(key: key)&.mappable
     end
 
+    # Every key's record, for callers resolving many rows.
+    def mappables
+      includes(:mappable).to_h { |mapping| [ mapping.key, mapping.mappable ] }
+    end
+
     def mappables_by_key(import)
       raise NotImplementedError, "Subclass must implement mappables_by_key"
     end

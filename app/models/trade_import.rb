@@ -15,12 +15,10 @@ class TradeImport < Import
     transaction do
       mappings.each(&:create_mappable!)
 
+      accounts = mappings.accounts.mappables
+
       trades = rows.map do |row|
-        mapped_account = if account
-          account
-        else
-          mappings.accounts.mappable_for(row.account)
-        end
+        mapped_account = account || accounts[row.account]
 
         # Try to find or create security with ticker only
         security = find_or_create_security(
